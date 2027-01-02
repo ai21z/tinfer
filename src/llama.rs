@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::config::LlamaConfig;
-use crate::math::{dot, dot_rows, linear_transposed, silu, softmax_in_place};
+use crate::math::{
+    PREFILL_ROWS, dot, dot_rows, linear_transposed, project_rows, silu, softmax_in_place,
+    supports_prefill_rows,
+};
 use crate::model::Model;
 use crate::tensors::{Tensor, TensorChecks, columns, row, row_count, tensor};
 
@@ -123,6 +126,11 @@ fn layer_forward(
     let scale = (head_dim as f32).sqrt();
     let mut outputs = Vec::with_capacity(rows.len());
     let mut scores = Vec::new();
+    let batch = rows.len() >= PREFILL_ROWS
+        && [gate_proj, up_proj, down_proj]
+            .into_iter()
+            .all(supports_prefill_rows);
+    let mut start = 0;
     for (row_values, rotation) in rows.iter().zip(rotations) {
         let normed = rms_norm(row_values, ln1_values, config.rms_norm_eps)?;
         let mut q = linear_transposed(&normed, q_proj, q_bias)?;
@@ -189,20 +197,65 @@ fn layer_forward(
             .zip(&projected)
             .map(|(a, b)| a + b)
             .collect();
-        let normed_2 = rms_norm(&hidden, ln2_values, config.rms_norm_eps)?;
-        let gate = linear_transposed(&normed_2, gate_proj, None)?;
-        let up = linear_transposed(&normed_2, up_proj, None)?;
-        let activated: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
-        let mlp_out = linear_transposed(&activated, down_proj, None)?;
-        outputs.push(
-            hidden
-                .iter()
-                .zip(&mlp_out)
-                .map(|(a, b)| a + b)
-                .collect::<Vec<f32>>(),
-        );
+        outputs.push(hidden);
+        let count = if batch && rows.len() - start >= PREFILL_ROWS {
+            PREFILL_ROWS
+        } else {
+            1
+        };
+        if outputs.len() - start == count {
+            mlp(
+                &mut outputs[start..],
+                ln2_values,
+                config.rms_norm_eps,
+                gate_proj,
+                up_proj,
+                down_proj,
+            )?;
+            start = outputs.len();
+        }
     }
     Ok(outputs)
+}
+
+fn mlp(
+    rows: &mut [Vec<f32>],
+    norm: &[f32],
+    eps: f32,
+    gate: &Tensor,
+    up: &Tensor,
+    down: &Tensor,
+) -> Result<()> {
+    let count = rows.len();
+    let input = if count == 1 {
+        rms_norm(&rows[0], norm, eps)?
+    } else {
+        let mut input = vec![0.0; count * norm.len()];
+        for (i, row) in rows.iter().enumerate() {
+            let values = rms_norm(row, norm, eps)?;
+            for (block, chunk) in input
+                .chunks_exact_mut(count * 8)
+                .zip(values.as_chunks::<8>().0)
+            {
+                block[i * 8..i * 8 + 8].copy_from_slice(chunk);
+            }
+        }
+        input
+    };
+    let mut activated = project_rows(&input, gate, count)?;
+    let up = project_rows(&input, up, count)?;
+    for (g, u) in activated.iter_mut().zip(up) {
+        *g = silu(*g) * u;
+    }
+    let output = project_rows(&activated, down, count)?;
+    for (i, row) in rows.iter_mut().enumerate() {
+        for (dst, block) in row.chunks_mut(8).zip(output.chunks(count * 8)) {
+            for (value, delta) in dst.iter_mut().zip(&block[i * 8..]) {
+                *value += delta;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct LlamaModel {
@@ -672,12 +725,17 @@ mod tests {
             }
             let mut model = LlamaModel::new(config.clone(), packed).unwrap();
             let mut reference = LlamaModel::new(config, expanded).unwrap();
-            let mut ids = vec![1, 2];
+            let mut ids = vec![1, 2, 4, 0, 3];
             assert_eq!(model.logits(&ids).unwrap(), reference.logits(&ids).unwrap());
+            for (layer, expected) in model.caches.iter().zip(&reference.caches) {
+                assert_eq!(layer.keys, expected.keys);
+                assert_eq!(layer.values, expected.values);
+            }
             for id in [4, 0, 3] {
                 ids.push(id);
                 assert_eq!(model.step(id).unwrap(), reference.logits(&ids).unwrap());
             }
+            assert_eq!(model.logits(&ids).unwrap(), reference.logits(&ids).unwrap());
         }
     }
 

@@ -1,6 +1,8 @@
 use std::arch::x86_64::*;
 use std::ops::Range;
 
+use crate::math::PREFILL_ROWS;
+
 // Each 8x8 tile keeps all 64 low bytes. If every high byte fits the
 // dictionary, two indices share a byte. Otherwise store all 64 high bytes.
 const BASE: u8 = 55;
@@ -77,16 +79,21 @@ impl Packed {
     }
 
     pub fn project(&self, x: &[f32], rows: Range<usize>) -> Vec<f32> {
-        assert_eq!(self.width, x.len());
         assert!(rows.start.is_multiple_of(8) && rows.end.is_multiple_of(8));
         assert!(supported());
         // SAFETY: runtime detection covers both required CPU features.
-        unsafe { self.project_avx512(x, rows) }
+        if x.len() == self.width {
+            unsafe { self.project_avx512::<1>(x, rows) }
+        } else {
+            assert_eq!(x.len(), self.width * PREFILL_ROWS);
+            unsafe { self.project_avx512::<PREFILL_ROWS>(x, rows) }
+        }
     }
 
     #[target_feature(enable = "avx512f,avx512dq")]
-    fn project_avx512(&self, x: &[f32], rows: Range<usize>) -> Vec<f32> {
-        let mut out = Vec::with_capacity(rows.len());
+    fn project_avx512<const N: usize>(&self, x: &[f32], rows: Range<usize>) -> Vec<f32> {
+        let mut out = Vec::with_capacity(rows.len() * N);
+        let inputs = x.as_chunks::<8>().0.as_chunks::<N>().0;
         let blocks = &self.offsets[rows.start / 8..rows.end / 8];
         let tiles = self.width / 8;
         let flags = self.compact[rows.start / 8 * tiles..].chunks_exact(tiles);
@@ -95,9 +102,11 @@ impl Packed {
         let lut = unsafe { _mm512_loadu_si512(dictionary().as_ptr().cast()) };
         for (&offset, flags) in blocks.iter().zip(flags) {
             let mut data = &self.data[offset..];
-            let mut sums = [_mm512_setzero_ps(); 4];
-            for (chunk, &compact) in x.as_chunks::<8>().0.iter().zip(flags) {
-                let input = unsafe { _mm512_broadcast_f32x8(_mm256_loadu_ps(chunk.as_ptr())) };
+            let mut sums = [[_mm512_setzero_ps(); 4]; N];
+            for (chunks, &compact) in inputs.iter().zip(flags) {
+                let input = chunks.map(|chunk| unsafe {
+                    _mm512_broadcast_f32x8(_mm256_loadu_ps(chunk.as_ptr()))
+                });
                 let (low, rest) = data.split_at(64);
                 let mut high = [_mm512_setzero_si512(); 4];
                 if compact {
@@ -118,11 +127,13 @@ impl Packed {
                 for (i, group) in low.as_chunks::<16>().0.iter().enumerate() {
                     let bits = _mm512_or_si512(high[i], _mm512_slli_epi32::<16>(widen(group)));
                     let weight = _mm512_castsi512_ps(bits);
-                    sums[i] = _mm512_add_ps(sums[i], _mm512_mul_ps(input, weight));
+                    for (sum, x) in sums.iter_mut().zip(input) {
+                        sum[i] = _mm512_add_ps(sum[i], _mm512_mul_ps(x, weight));
+                    }
                 }
             }
             // Each register holds two independent rows in the original eight-lane order.
-            for sum in sums {
+            for sum in sums.into_iter().flatten() {
                 let mut pair = [0.0; 16];
                 unsafe { _mm512_storeu_ps(pair.as_mut_ptr(), sum) };
                 out.push(pair[..8].iter().sum());

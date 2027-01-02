@@ -12,6 +12,12 @@ which parts of the CLI are public.
   median. [Compare prefill and decode](docs/benchmarks.md#measure-prefill)
   on the same prompts with BF16 packing off and on.
 
+### Changed
+
+- On x86-64 CPUs with AVX2, eligible BF16 Llama and Qwen layers now
+  [reuse feed-forward weights across four prompt tokens](docs/architecture.md#cpu-execution)
+  during prefill.
+
 ### Fixed
 
 - Reject `is_causal` values other than `true` in `config.json`. Earlier

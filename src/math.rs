@@ -6,6 +6,16 @@ use anyhow::{Context, Result, bail};
 
 use crate::tensors::{Bf16Matrix, Tensor, bf16_to_f32};
 
+pub const PREFILL_ROWS: usize = 4;
+
+pub fn supports_prefill_rows(weight: &Tensor) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    avx2 && weight.bf16_matrix().is_some() && weight.shape.iter().all(|n| n.is_multiple_of(8))
+}
+
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     dot_with(a, b, |v| v)
 }
@@ -29,12 +39,16 @@ fn dot_with<T: Copy>(a: &[f32], b: &[T], decode: impl Fn(T) -> f32) -> f32 {
 }
 
 pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
+    project_rows(input, weight, 1)
+}
+
+pub fn project_rows(input: &[f32], weight: &Tensor, batch: usize) -> Result<Vec<f32>> {
     let [rows, columns] = weight.shape.as_slice() else {
         bail!("weight must have shape [rows, columns]");
     };
     let rows = usize::try_from(*rows).context("row count does not fit in usize")?;
     let columns = usize::try_from(*columns).context("column count does not fit in usize")?;
-    if input.len() != columns {
+    if columns.checked_mul(batch) != Some(input.len()) {
         bail!("row has {} numbers, weight expects {columns}", input.len());
     }
     if columns == 0 {
@@ -43,6 +57,9 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
     let expected = rows
         .checked_mul(columns)
         .context("weight shape is too large")?;
+    if batch != 1 && (batch != PREFILL_ROWS || !supports_prefill_rows(weight)) {
+        bail!("invalid BF16 prefill tile");
+    }
     if let Some(matrix) = weight.bf16_matrix() {
         if matrix.elements().len() != expected {
             bail!("weight data does not match its shape");
@@ -53,10 +70,10 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
                     .get_or_init(ProjectionPool::new)
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(pool.project(input, matrix, rows))
+                Ok(pool.project(input, matrix, rows, columns))
             });
         }
-        return Ok(project_bf16(input, matrix.elements()));
+        return Ok(project_bf16(input, matrix.elements(), columns));
     }
     let values = weight.values()?;
     if values.len() != expected {
@@ -71,6 +88,7 @@ pub fn dot_rows(input: &[f32], weight: &Tensor) -> Result<Vec<f32>> {
 struct Job {
     matrix: Bf16Matrix,
     rows: std::ops::Range<usize>,
+    width: usize,
     input: Vec<f32>,
 }
 
@@ -98,7 +116,7 @@ impl ProjectionWorker {
         thread::Builder::new()
             .spawn(move || {
                 while let Some(job) = receive(&requests, spin) {
-                    let output = project_range(&job.input, &job.matrix, job.rows);
+                    let output = project_range(&job.input, &job.matrix, job.rows, job.width);
                     if outputs.send(output).is_err() {
                         break;
                     }
@@ -155,17 +173,17 @@ impl ProjectionPool {
         })
     }
 
-    fn project(&self, input: &[f32], matrix: &Bf16Matrix, rows: usize) -> Vec<f32> {
+    fn project(&self, input: &[f32], matrix: &Bf16Matrix, rows: usize, width: usize) -> Vec<f32> {
         #[cfg(target_arch = "x86_64")]
         if self.pack
             && matrix
                 .packed
-                .get_or_init(|| crate::packed::Packed::new(matrix.elements(), input.len()))
+                .get_or_init(|| crate::packed::Packed::new(matrix.elements(), width))
                 .is_some()
         {
             self.used_packing.set(true);
         }
-        let group = if self.pack && rows.is_multiple_of(8) {
+        let group = if (self.pack || input.len() != width) && rows.is_multiple_of(8) {
             8
         } else {
             1
@@ -178,6 +196,7 @@ impl ProjectionPool {
             let job = Job {
                 matrix: matrix.clone(),
                 rows: start..start + stride,
+                width,
                 input: input.to_vec(),
             };
             if worker.jobs.send(job).is_err() {
@@ -185,8 +204,8 @@ impl ProjectionPool {
             }
             sent += 1;
         }
-        let mut output = project_range(input, matrix, 0..local);
-        output.reserve_exact(rows - local);
+        let mut output = project_range(input, matrix, 0..local, width);
+        output.reserve_exact((rows - local) * (input.len() / width));
         let mut threads = 1;
         for (i, worker) in self.workers[..sent].iter().enumerate() {
             if let Some(part) = receive(&worker.results, self.pack) {
@@ -194,41 +213,77 @@ impl ProjectionPool {
                 output.extend(part);
             } else {
                 let start = local + i * stride;
-                output.extend(project_range(input, matrix, start..start + stride));
+                output.extend(project_range(input, matrix, start..start + stride, width));
             }
         }
         if sent < self.workers.len() {
-            output.extend(project_range(input, matrix, local + sent * stride..rows));
+            output.extend(project_range(
+                input,
+                matrix,
+                local + sent * stride..rows,
+                width,
+            ));
         }
         self.used_threads.set(threads);
         output
     }
 }
 
-fn project_range(input: &[f32], matrix: &Bf16Matrix, rows: std::ops::Range<usize>) -> Vec<f32> {
+fn project_range(
+    input: &[f32],
+    matrix: &Bf16Matrix,
+    rows: std::ops::Range<usize>,
+    width: usize,
+) -> Vec<f32> {
     #[cfg(target_arch = "x86_64")]
     if let Some(Some(packed)) = matrix.packed.get() {
         return packed.project(input, rows);
     }
     project_bf16(
         input,
-        &matrix.elements()[rows.start * input.len()..rows.end * input.len()],
+        &matrix.elements()[rows.start * width..rows.end * width],
+        width,
     )
 }
 
-fn project_bf16(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
+fn project_bf16(input: &[f32], matrix: &[[u8; 2]], width: usize) -> Vec<f32> {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the runtime check guarantees AVX2 for this call.
-        return unsafe { bf16_rows_avx2(input, matrix) };
+        return unsafe { bf16_rows_avx2(input, matrix, width) };
     }
+    debug_assert_eq!(input.len(), width);
     bf16_rows(input, matrix)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn bf16_rows_avx2(input: &[f32], matrix: &[[u8; 2]]) -> Vec<f32> {
-    bf16_rows(input, matrix)
+fn bf16_rows_avx2(input: &[f32], matrix: &[[u8; 2]], width: usize) -> Vec<f32> {
+    use std::arch::x86_64::*;
+    if input.len() == width {
+        return bf16_rows(input, matrix);
+    }
+    let inputs = input.as_chunks::<8>().0.as_chunks::<PREFILL_ROWS>().0;
+    let mut out = Vec::with_capacity(matrix.len() / width * PREFILL_ROWS);
+    for block in matrix.chunks_exact(8 * width) {
+        let mut tile = [[0.0; 8]; PREFILL_ROWS];
+        for (i, row) in block.chunks_exact(width).enumerate() {
+            let mut sums = [_mm256_setzero_ps(); PREFILL_ROWS];
+            for (chunk, values) in row.as_chunks::<8>().0.iter().zip(inputs) {
+                let bits = _mm256_cvtepu16_epi32(bytemuck::cast(*chunk));
+                let weights = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(bits));
+                for (sum, x) in sums.iter_mut().zip(values) {
+                    *sum = _mm256_add_ps(*sum, _mm256_mul_ps(bytemuck::cast(*x), weights));
+                }
+            }
+            for (dst, sum) in tile.iter_mut().zip(sums) {
+                let lanes: [f32; 8] = bytemuck::cast(sum);
+                dst[i] = lanes.iter().sum();
+            }
+        }
+        out.extend_from_slice(tile.as_flattened());
+    }
+    out
 }
 
 #[inline(always)]
@@ -382,13 +437,65 @@ mod tests {
             pool.pack = crate::packed::supported();
         }
         let expected = bf16_rows(&input, matrix.elements());
-        assert_eq!(pool.project(&input, matrix, rows), expected);
+        assert_eq!(pool.project(&input, matrix, rows, input.len()), expected);
         assert_eq!(pool.used_packing.get(), pool.pack);
         let active = pool.workers.len() + 1;
         assert_eq!(pool.used_threads.get(), active);
         pool.workers.push(ProjectionWorker { jobs, results });
-        assert_eq!(pool.project(&input, matrix, rows), expected);
+        assert_eq!(pool.project(&input, matrix, rows, input.len()), expected);
         assert_eq!(pool.used_threads.get(), active);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefill_tiles_match_individual_rows_with_and_without_packing() {
+        let (width, rows) = (24, 40);
+        let bits = (0..width * rows).map(|i| {
+            if i == 17 {
+                0x3f80
+            } else {
+                0x3900 + (i % 700) as u16
+            }
+        });
+        let weights = test_bf16_matrix(vec![rows as u64, width as u64], bits);
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        assert_eq!(supports_prefill_rows(&weights), avx2);
+        if !avx2 {
+            return;
+        }
+        let matrix = weights.bf16_matrix().unwrap();
+        let inputs: Vec<Vec<f32>> = (0..PREFILL_ROWS)
+            .map(|i| (0..width).map(|j| (i as f32 - j as f32) / 13.0).collect())
+            .collect();
+        let expected: Vec<_> = inputs
+            .iter()
+            .map(|x| bf16_rows(x, matrix.elements()))
+            .collect();
+        let interleave = |values: &[Vec<f32>]| {
+            let mut output = Vec::new();
+            for col in (0..values[0].len()).step_by(8) {
+                for row in values {
+                    output.extend_from_slice(&row[col..col + 8]);
+                }
+            }
+            output
+        };
+        let input = interleave(&inputs);
+        let expected = interleave(&expected);
+        let mut pool = ProjectionPool {
+            workers: vec![ProjectionWorker::start(false).unwrap()],
+            pack: false,
+            used_packing: Cell::new(false),
+            used_threads: Cell::new(1),
+        };
+        assert_eq!(pool.project(&input, matrix, rows, width), expected);
+        pool.pack = crate::packed::supported();
+        let (jobs, _) = mpsc::channel();
+        let (_, results) = mpsc::channel();
+        pool.workers.push(ProjectionWorker { jobs, results });
+        assert_eq!(pool.project(&input, matrix, rows, width), expected);
+        assert_eq!(pool.used_packing.get(), pool.pack);
+        assert_eq!(pool.used_threads.get(), 2);
     }
 
     #[test]

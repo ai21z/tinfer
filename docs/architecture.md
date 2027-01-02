@@ -200,6 +200,18 @@ Ekroe can split rows between the decoding thread and reusable workers.
 Each thread computes complete rows. Ekroe joins the results in order and
 computes missing rows locally if a worker fails.
 
+During prefill, dense Llama and Qwen layers can process four prompt
+tokens together in the feed-forward network. This requires x86-64 with
+AVX2 and BF16 gate, up and down matrices whose dimensions are multiples
+of eight. Attention still processes the tokens in order.
+
+For each output row, Ekroe reuses the same weights across all four
+tokens. It stores eight values from the first token, then eight from
+each of the other three, and repeats this layout across the row. The
+down projection reads the activated values in that same order. Only
+four tokens need intermediate activations at once. Leftover tokens,
+unsupported matrices and decoding use the single-token path.
+
 The [optional AVX-512 path](configuration.md#benchmark-settings) caches a
 second copy of eligible matrices in 8×8 tiles. Both dimensions must be
 multiples of eight. Each tile keeps all 64 low bytes. If all the high
